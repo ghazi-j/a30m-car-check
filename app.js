@@ -55,6 +55,7 @@ function allowed(i) {
   if (c === 0x60C9 || c === 0x6020 || c === 0x60C0) return i.length === 2;
   if (c === 0x6005) return i.length === 4 && i[2] === 7 && i[3] === 0;
   if (c === 0x6012) return i.length === 10 && hex(i.slice(2)) === '00 07 A1 20 00 07 A1 20';
+  if (c === 0x6002) return i.length === 8 && hex(i.slice(2)) === '00 07 A1 20 00 00';
   if (c === 0x600E) return i.length === 3 && i[2] === 0;
   if (c !== 0x6104) return false;
   const n = i[2] << 8 | i[3], f = i.slice(4, 4 + n), ext = f[0] & 0x80;
@@ -64,7 +65,7 @@ function allowed(i) {
   const functional = id === (ext ? 0x18DB33F1 : 0x7DF);
   const physical = ext ? id >= 0x18DA00F1 && id <= 0x18DAFFF1 && (id & 255) === 0xF1 : id >= 0x7E0 && id <= 0x7E7;
   if (d[0] === 0x30) return physical;
-  return functional && d[0] >= 1 && d[0] <= 7 && OBD_READ.has(d[1]);
+  return (functional || (!ext && id === 0x7E0)) && d[0] >= 1 && d[0] <= 7 && OBD_READ.has(d[1]);
 }
 
 // ---------- A30M session ----------
@@ -98,7 +99,10 @@ class Vci {
       const f = await this.next(Math.max(1, acks && setup ? Math.min(400, end - performance.now()) : end - performance.now()));
       if (!f) { if (setup && acks) return []; continue; }
       if (f.seq !== this.seq) continue;
-      if (f.payload[0] === 0) { if (++acks > 1 && setup) return []; continue; }
+      if (f.payload[0] === 0) {
+        if (f.payload[4]) throw Error(`the A30M does not support this (status ${hex([f.payload[4]])})`);
+        if (++acks > 1 && setup) return []; continue;
+      }
       const r = unbatch(f.payload);
       if (setup && r.some(x => x[0])) throw Error('The A30M refused the car network setting');
       return r;
@@ -128,7 +132,7 @@ class Vci {
 
 // ---------- OBD over CAN ----------
 class Obd {
-  constructor(vci) { this.v = vci; this.ext = false; this.ctl = 0; }
+  constructor(vci) { this.v = vci; this.ext = false; this.ctl = 1; this.to = 0x7DF; }
   frame(id, d) {
     d = [...d]; while (d.length < 8) d.push(0);
     const h = this.ext ? [0x88, id >>> 24, id >> 16 & 255, id >> 8 & 255, id & 255] : [8, id >> 8, id & 255];
@@ -145,7 +149,7 @@ class Obd {
   // One request, answers from every control unit that replies: [{id, data}]
   async ask(req, { ms = 1200, all = true } = {}) {
     const v = this.v; v.seq = v.seq + 1 & 0xFFFF; v.frames = [];
-    await v.send([this.frame(this.ext ? 0x18DB33F1 : 0x7DF, [req.length, ...req])]);
+    await v.send([this.frame(this.ext ? 0x18DB33F1 : this.to, [req.length, ...req])]);
     const parts = new Map(), done = [], sent = new Set([v.seq]);
     let end = performance.now() + ms;
     while (performance.now() < end) {
@@ -179,15 +183,21 @@ class Obd {
     if (parts.size) throw Error('An answer from the car was cut off');
     return done;
   }
+  // Settings go one at a time so a refusal is visible: older A30M firmware may not know the newer speed command.
   async open() {
-    const speed = [0x60, 0x12, 0, 7, 0xA1, 0x20, 0, 7, 0xA1, 0x20];
-    await this.v.run([[0x60, 5, 7, 0], speed, [0x60, 0x0E, 0]], { setup: true });
-    for (const ext of [false, true]) for (const ctl of [0, 1]) {
-      this.ext = ext; this.ctl = ctl;
-      const r = await this.ask([1, 0]);
-      if (r.length) { log(`# car answered: ${ext ? 29 : 11} bit, control ${ctl}, ${r.length} unit(s)`); return; }
+    const set = async (name, item) => { try { await this.v.run([item], { setup: true }); log(`# ${name}: accepted`); return true; } catch (e) { log(`! ${name}: ${plain(e)}`); return false; } };
+    const speeds = [['new speed command', [0x60, 0x12, 0, 7, 0xA1, 0x20, 0, 7, 0xA1, 0x20]], ['old speed command', [0x60, 0x02, 0, 7, 0xA1, 0x20, 0, 0]]];
+    let any = false;
+    for (const [name, item] of speeds) {
+      if (!await set('car network type', [0x60, 5, 7, 0]) || !await set(name, item)) continue;
+      any = true; await set('flow control', [0x60, 0x0E, 0]);
+      for (const [ext, to, who] of [[false, 0x7DF, 'all units'], [false, 0x7E0, 'engine computer directly'], [false, 0x7DF, 'all units again'], [true, 0, 'all units, long address']]) {
+        this.ext = ext; this.to = to; log(`# asking ${who}`);
+        const r = await this.ask([1, 0], { ms: 1500 });
+        if (r.length) { log(`# car answered: ${name}, ${who}, ${r.length} unit(s)`); return; }
+      }
     }
-    throw Error('The A30M works, but the car did not answer. Check the ignition is on.');
+    throw Error(any ? 'The A30M asked, but the car did not answer. Copy the connection log for Claude.' : 'The A30M refused the car network settings. Copy the connection log for Claude.');
   }
 }
 const s8 = a => (a - 128) * 100 / 128;
@@ -434,7 +444,7 @@ class Sim {
     if (c === 0x60C9) return this.out(seq, batch([[0, 0]]), 8);
     if (c === 0x6020) { const v = 12850 + Math.round(60 * Math.sin(performance.now() / 900)); return this.out(seq, batch([[v >> 8, v & 255]]), 8); }
     if (c === 0x60C0) return this.out(seq, batch([[0x77, 0x10, 0x27, 0x80]]), 8);
-    if (c === 0x6005) return this.out(seq, ack, 8);
+    if ([0x6005, 0x6012, 0x6002, 0x600E].includes(c)) return this.out(seq, ack, 8);
     if (c !== 0x6104) return;
     const f = items[0].slice(4, -1), id = f[1] << 8 | f[2], d = f.slice(3), can = (i, x) => { x = [...x]; while (x.length < 8) x.push(0); return [8, i >> 8, i & 255, ...x]; };
     if (f[0] & 0x80) return;
@@ -474,5 +484,5 @@ $('live').onclick = () => {
 $('stop').onclick = async () => { liveOn = false; const l = link; link = vci = obd = null; if (l) l.close(); await sleep(50); status('Disconnected.'); buttons(); };
 $('copy').onclick = () => copy(report());
 $('copylog').onclick = () => copy(cleanLog(LOG));
-log('# app version 5');
+log('# app version 6');
 buttons();
