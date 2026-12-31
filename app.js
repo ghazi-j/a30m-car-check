@@ -267,7 +267,7 @@ function buttons() {
 }
 async function guard(fn) {
   if (busy) return; busy = true; buttons();
-  try { await fn(); } catch (e) { status(e.message || String(e), true); } finally { busy = false; buttons(); draw(); }
+  try { await fn(); } catch (e) { status(plain(e), true); } finally { busy = false; buttons(); draw(); }
 }
 async function privately(fn) { const a = LOG.length; try { return await fn(); } finally { for (let i = Math.min(a, LOG.length); i < LOG.length; i++) if (/ [<>] /.test(LOG[i])) LOG[i] += ' ~'; } }
 
@@ -326,20 +326,31 @@ async function sample() {
 }
 
 // ---------- Bluetooth ----------
-const SERVICES = [0xFEE7, 0xFFF0, 0xFFE0, 0x18F0];
+// Bluefy on iPhone rejects short numeric IDs with a bare "2" and mishandles name filters, so: full IDs, no filters.
+const full = x => '0000' + x + '-0000-1000-8000-00805f9b34fb';
+const same = (uuid, x) => { const u = String(uuid).toLowerCase(); return u === x || u === full(x); };
+const SERVICES = ['fee7', 'fff0', 'ffe0', '18f0'];
+const plain = e => e && e.message ? e.message : String(e);
 class Ble {
-  async open(any) {
+  async open() {
     if (!navigator.bluetooth) throw Error('This browser cannot use Bluetooth. On iPhone, open this page in the free Bluefy app.');
-    const dev = await navigator.bluetooth.requestDevice(any ? { acceptAllDevices: true, optionalServices: SERVICES } : { filters: [{ namePrefix: 'A30' }, { services: [0xFEE7] }], optionalServices: SERVICES });
+    const t = performance.now(); let dev;
+    try { dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES.map(full) }); }
+    catch (e) {
+      log(`! device list closed after ${Math.round(performance.now() - t)} ms: ${e && e.name || typeof e} ${plain(e)}`);
+      if (performance.now() - t > 400) throw Error('No device chosen. Tap Connect again and pick the one starting with A30M.');
+      try { dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true }); }
+      catch (e2) { log(`! second try: ${e2 && e2.name || typeof e2} ${plain(e2)}`); throw Error('No device list or no device chosen. In iPhone Settings, allow Bluetooth for Bluefy, then try again.'); }
+    }
     log('# device type ' + (dev.name || 'no name').split('-')[0]); this.dev = dev;
     dev.addEventListener('gattserverdisconnected', () => this.onclose && this.onclose());
     try {
       const gatt = await dev.gatt.connect(); let pick = null;
       for (const s of SERVICES) {
-        let sv; try { sv = await gatt.getPrimaryService(s); } catch { continue; }
+        let sv; try { sv = await gatt.getPrimaryService(full(s)); } catch (e) { log(`# no service ${s}: ${plain(e)}`); continue; }
         const cs = await sv.getCharacteristics();
-        for (const c of cs) log(`# service ${s.toString(16)} characteristic ${c.uuid.slice(4, 8)} ${['notify', 'write', 'writeWithoutResponse'].filter(k => c.properties[k]).join(' ')}`);
-        if (s === 0xFEE7) { const w = cs.find(c => c.uuid.startsWith('000036f5')), n = cs.find(c => c.uuid.startsWith('000036f6')); if (w && n) { pick = [w, n]; break; } }
+        for (const c of cs) log(`# service ${s} characteristic ${String(c.uuid).slice(0, 8)} ${['notify', 'indicate', 'write', 'writeWithoutResponse'].filter(k => c.properties && c.properties[k]).join(' ')}`);
+        if (s === 'fee7') { const w = cs.find(c => same(c.uuid, '36f5')), n = cs.find(c => same(c.uuid, '36f6')); if (w && n) { pick = [w, n]; break; } }
       }
       if (!pick) throw Error('Connected, but the A30M data channel was not found. Copy the connection log for Claude.');
       [this.w, this.n] = pick;
@@ -349,7 +360,7 @@ class Ble {
     return this;
   }
   async write(b) {
-    const ack = this.w.properties.write;
+    const p = this.w.properties, ack = !p || p.write || !p.writeWithoutResponse;
     for (let i = 0; i < b.length; i += 20) {
       const c = b.slice(i, i + 20);
       if (ack) await (this.w.writeValueWithResponse ? this.w.writeValueWithResponse(c) : this.w.writeValue(c));
@@ -400,9 +411,8 @@ class Sim {
 
 // ---------- buttons ----------
 async function copy(text) { $('report').value = text; try { await navigator.clipboard.writeText(text); status('Copied. Paste it into the chat with Claude.'); } catch { $('result').hidden = false; $('report').hidden = false; $('report').select(); status('Select all the text in the box and copy it.'); } }
-const connect = any => guard(async () => { status('Choose your A30M in the list…'); const b = new Ble(); try { await b.open(any); } catch (e) { $('any').hidden = !navigator.bluetooth; throw /cancel|chosen/i.test(e.message) ? Error('No device chosen. If the A30M was not listed, try "show all devices".') : e; } status('Connected by Bluetooth. Checking the A30M…'); await start(b, false); });
-$('connect').onclick = () => connect(false);
-$('any').onclick = () => connect(true);
+const connect = () => guard(async () => { status('Choose the device starting with A30M…'); const b = new Ble(); await b.open(); status('Connected by Bluetooth. Checking the A30M…'); await start(b, false); });
+$('connect').onclick = connect;
 $('demo').onclick = () => guard(() => start(new Sim(), true));
 $('scan').onclick = () => guard(scan);
 $('live').onclick = () => {
@@ -412,4 +422,5 @@ $('live').onclick = () => {
 $('stop').onclick = async () => { liveOn = false; const l = link; link = vci = obd = null; if (l) l.close(); await sleep(50); status('Disconnected.'); buttons(); };
 $('copy').onclick = () => copy(report());
 $('copylog').onclick = () => copy(cleanLog(LOG));
+log('# app version 2');
 buttons();

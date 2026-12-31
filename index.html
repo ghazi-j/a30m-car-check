@@ -29,7 +29,6 @@ summary{min-height:44px;padding:10px 0;font-weight:700;cursor:pointer}[hidden]{d
 <div id="status" role="status">Plug the A30M into the car, turn the ignition on, and close the XTOOL app. Stay parked.</div>
 <div class="row"><button class="main" id="connect">Connect to A30M</button><button id="demo">Try a simulated car</button></div>
 <div class="row"><button id="scan" disabled>Read the car</button><button id="live" disabled>Start live data</button><button id="stop" hidden>Disconnect</button></div>
-<button id="any" hidden>My A30M is not in the list: show all devices</button>
 <section id="result" hidden>
 <p id="sim" class="small" hidden><b>Simulated car. These are not your car's results.</b></p>
 <h2>Live readings</h2><div class="grid" id="gauges"></div>
@@ -39,7 +38,7 @@ summary{min-height:44px;padding:10px 0;font-weight:700;cursor:pointer}[hidden]{d
 <div class="row"><button class="main" id="copy">Copy report</button></div><textarea id="report" aria-label="Report text" readonly hidden></textarea>
 </section>
 <details><summary>Connection log</summary><div id="log"></div><div class="row"><button id="copylog">Copy log</button></div></details>
-<p class="small">Unofficial test version, not made by XTOOL. It covers engine and emissions data only. Use XTOOL's app for ABS, airbags and tests. Do not use it while driving.</p>
+<p class="small">Unofficial test version 2, not made by XTOOL. It covers engine and emissions data only. Use XTOOL's app for ABS, airbags and tests. Do not use it while driving.</p>
 </main>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body></html>
