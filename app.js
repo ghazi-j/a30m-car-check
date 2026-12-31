@@ -53,7 +53,8 @@ const OBD_READ = new Set([0x01, 0x02, 0x03, 0x07, 0x09, 0x0A]);
 function allowed(i) {
   const c = i[0] << 8 | i[1];
   if (c === 0x60C9 || c === 0x6020 || c === 0x60C0) return i.length === 2;
-  if (c === 0x6005) return i.length === 4 && i[2] === 7 && i[3] === 0;
+  if (c === 0x6005) return i.length === 4 && i[2] >= 7 && i[2] <= 9 && i[3] <= 1; // the three plain CAN types
+  if (c === 0x6001) return i.length === 4 && i[2] === 0 && i[3] === 0x31; // the one pin choice seen in XTOOL's own app
   if (c === 0x6012) return i.length === 10 && hex(i.slice(2)) === '00 07 A1 20 00 07 A1 20';
   if (c === 0x6002) return i.length === 8 && hex(i.slice(2)) === '00 07 A1 20 00 00';
   if (c === 0x600E) return i.length === 3 && i[2] === 0;
@@ -147,7 +148,7 @@ class Obd {
     return { id, d: i.slice(o, o + n) };
   }
   // One request, answers from every control unit that replies: [{id, data}]
-  async ask(req, { ms = 1200, all = true } = {}) {
+  async ask(req, { ms = 1200, all = true, quick = false } = {}) {
     const v = this.v; v.seq = v.seq + 1 & 0xFFFF; v.frames = [];
     await v.send([this.frame(this.ext ? 0x18DB33F1 : this.to, [req.length, ...req])]);
     const parts = new Map(), done = [], sent = new Set([v.seq]);
@@ -155,8 +156,10 @@ class Obd {
     while (performance.now() < end) {
       const f = await v.next(Math.max(1, end - performance.now()));
       if (!f || !sent.has(f.seq) || f.payload[0] === 0) continue;
-      for (const item of unbatch(f.payload)) {
-        const c = this.unpack(item); if (!c) continue;
+      const items = unbatch(f.payload);
+      if (quick && !items.length) end = Math.min(end, performance.now() + 120);
+      for (const item of items) {
+        const c = this.unpack(item); if (!c) { log('# unexpected data from the car side: ' + hex(item)); this.odd = true; if (quick) end = Math.min(end, performance.now() + 250); continue; }
         const { id, d } = c, t = d[0] >> 4; let data = null;
         if (t === 0) data = d.slice(1, 1 + (d[0] & 15));
         else if (t === 1) {
@@ -183,21 +186,28 @@ class Obd {
     if (parts.size) throw Error('An answer from the car was cut off');
     return done;
   }
-  // Settings go one at a time so a refusal is visible: older A30M firmware may not know the newer speed command.
+  // Nobody has published settings proven on a car, so try each plausible set until the car answers.
+  // Default pins come first because a pin choice stays active in the A30M once sent.
   async open() {
-    const set = async (name, item) => { try { await this.v.run([item], { setup: true }); log(`# ${name}: accepted`); return true; } catch (e) { log(`! ${name}: ${plain(e)}`); return false; } };
-    const speeds = [['new speed command', [0x60, 0x12, 0, 7, 0xA1, 0x20, 0, 7, 0xA1, 0x20]], ['old speed command', [0x60, 0x02, 0, 7, 0xA1, 0x20, 0, 0]]];
-    let any = false;
-    for (const [name, item] of speeds) {
-      if (!await set('car network type', [0x60, 5, 7, 0]) || !await set(name, item)) continue;
+    const set = async (name, item) => { try { await this.v.run([item], { setup: true }); return true; } catch (e) { if (!vci) throw e; log(`! ${name}: ${plain(e)}`); return false; } };
+    const fast = [0x60, 0x12, 0, 7, 0xA1, 0x20, 0, 7, 0xA1, 0x20], old = [0x60, 0x02, 0, 7, 0xA1, 0x20, 0, 0], tries = [];
+    for (const pins of [0, 1]) for (const flag of [0, 1]) for (const type of [7, 8, 9]) tries.push([type, flag, pins, 'new']);
+    for (const type of [7, 8, 9]) tries.push([type, 0, 1, 'old']);
+    let any = false, k = 0; this.odd = false;
+    for (const [type, flag, pins, speed] of tries) {
+      const name = `type ${type} flag ${flag} pins ${pins ? '31' : 'default'} speed ${speed}`;
+      status(`Looking for the car, try ${++k} of ${tries.length}…`); log(`# try ${k}: ${name}`);
+      if (!await set('network type', [0x60, 5, type, flag])) continue;
+      if (pins && !await set('pins', [0x60, 1, 0, 0x31])) continue;
+      if (!await set('speed', speed === 'new' ? fast : old)) continue;
       any = true; await set('flow control', [0x60, 0x0E, 0]);
-      for (const [ext, to, who] of [[false, 0x7DF, 'all units'], [false, 0x7E0, 'engine computer directly'], [false, 0x7DF, 'all units again'], [true, 0, 'all units, long address']]) {
-        this.ext = ext; this.to = to; log(`# asking ${who}`);
-        const r = await this.ask([1, 0], { ms: 1500 });
-        if (r.length) { log(`# car answered: ${name}, ${who}, ${r.length} unit(s)`); return; }
+      for (const [ext, to] of [[false, 0x7DF], [false, 0x7E0], ...(flag ? [] : [[true, 0]])]) {
+        this.ext = ext; this.to = to;
+        const r = await this.ask([1, 0], { ms: 1500, quick: true });
+        if (r.length) { log(`# car answered: ${name}, ${ext ? 'long address' : to.toString(16)}, ${r.length} unit(s)`); return; }
       }
     }
-    throw Error(any ? 'The A30M asked, but the car did not answer. Copy the connection log for Claude.' : 'The A30M refused the car network settings. Copy the connection log for Claude.');
+    throw Error(!any ? 'The A30M refused the car network settings. Copy the connection log for Claude.' : this.odd ? 'Something answered, but not in the expected form. Copy the connection log for Claude.' : `Tried ${tries.length} settings, but the car did not answer. Copy the connection log for Claude.`);
   }
 }
 const s8 = a => (a - 128) * 100 / 128;
@@ -444,7 +454,7 @@ class Sim {
     if (c === 0x60C9) return this.out(seq, batch([[0, 0]]), 8);
     if (c === 0x6020) { const v = 12850 + Math.round(60 * Math.sin(performance.now() / 900)); return this.out(seq, batch([[v >> 8, v & 255]]), 8); }
     if (c === 0x60C0) return this.out(seq, batch([[0x77, 0x10, 0x27, 0x80]]), 8);
-    if ([0x6005, 0x6012, 0x6002, 0x600E].includes(c)) return this.out(seq, ack, 8);
+    if ([0x6005, 0x6001, 0x6012, 0x6002, 0x600E].includes(c)) return this.out(seq, ack, 8);
     if (c !== 0x6104) return;
     const f = items[0].slice(4, -1), id = f[1] << 8 | f[2], d = f.slice(3), can = (i, x) => { x = [...x]; while (x.length < 8) x.push(0); return [8, i >> 8, i & 255, ...x]; };
     if (f[0] & 0x80) return;
@@ -484,5 +494,5 @@ $('live').onclick = () => {
 $('stop').onclick = async () => { liveOn = false; const l = link; link = vci = obd = null; if (l) l.close(); await sleep(50); status('Disconnected.'); buttons(); };
 $('copy').onclick = () => copy(report());
 $('copylog').onclick = () => copy(cleanLog(LOG));
-log('# app version 6');
+log('# app version 7');
 buttons();
