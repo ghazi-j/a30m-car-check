@@ -105,14 +105,22 @@ class Vci {
     }
     throw Error(acks ? 'The A30M acknowledged but sent no data' : 'No answer from the A30M');
   }
+  // A real A30M over iPhone Bluetooth answers the link test with acknowledges only (00 00 02 00 00).
+  // The notes say bytes 3 and 4 both zero mean it is alive, so either form counts.
   async hello() {
-    let e;
-    for (let k = 0; k < 3; k++) try {
-      const r = await this.run([[0x60, 0xC9]], { ms: 1200, first: true });
-      if (r[0] && r[0][0] === 0 && r[0][1] === 0) return;
-      e = Error('The A30M is not ready');
-    } catch (x) { e = x; }
-    throw e;
+    let bad = '';
+    for (let k = 0; k < 3; k++) {
+      this.frames = [];
+      await this.send([[0x60, 0xC9]]);
+      const end = performance.now() + 1200;
+      while (performance.now() < end) {
+        const f = await this.next(Math.max(1, end - performance.now()));
+        if (!f || f.seq !== this.seq) continue;
+        if (f.payload.length >= 5 && f.payload[3] === 0 && f.payload[4] === 0) { await sleep(600); this.frames = []; return; }
+        bad = hex(f.payload);
+      }
+    }
+    throw Error(bad ? 'The A30M is not ready: ' + bad : 'No answer from the A30M');
   }
   async volts() { const [r] = await this.run([[0x60, 0x20]]); if (!r || r.length < 2) throw Error('No voltage in the answer'); return (r[0] << 8 | r[1]) / 1000; }
   async firmware() { const [r] = await this.run([[0x60, 0xC0]]); return r && r.length > 3 ? r[2].toString(16) + '.' + r[3].toString(16).padStart(2, '0') : '?'; }
@@ -240,7 +248,7 @@ function findings() {
 }
 function li(cls, a, b) { const e = document.createElement('li'), h = document.createElement('b'), s = document.createElement('span'); e.className = cls; h.textContent = a; s.textContent = b; e.append(h, s); return e; }
 function draw() {
-  $('result').hidden = S.volts == null; $('sim').hidden = !S.demo;
+  $('result').hidden = !S.on; $('sim').hidden = !S.demo;
   const g = [['Battery at socket', S.volts == null ? '–' : S.volts.toFixed(2) + ' V']];
   for (const p of S.pids) if (S.now[p] != null) g.push([PIDS[p][0], S.now[p].toFixed(PIDS[p][3]) + ' ' + PIDS[p][1]]);
   $('gauges').replaceChildren(...g.map(([k, v]) => { const d = document.createElement('div'), b = document.createElement('b'), s = document.createElement('span'); s.textContent = k; b.textContent = v; d.append(s, b); return d; }));
@@ -274,9 +282,17 @@ async function privately(fn) { const a = LOG.length; try { return await fn(); } 
 async function start(l, demo) {
   S = fresh(); S.demo = demo; link = l; const v = new Vci(l);
   l.onclose = () => { if (link !== l) return; vci = obd = link = null; liveOn = false; status('The A30M disconnected.', true); buttons(); };
-  try { await v.hello(); S.volts = await v.volts(); S.fw = await v.firmware(); }
-  catch (e) { link = null; l.close(); throw e; }
-  vci = v; status((demo ? 'Simulated A30M' : 'A30M') + ` connected. Battery ${S.volts.toFixed(2)} V. Now press "Read the car".`);
+  try { await v.hello(); } catch (e) { link = null; l.close(); throw e; }
+  vci = v; await readVolts(2);
+  try { S.fw = await v.firmware(); } catch (e) { if (!vci) throw e; log('! firmware: ' + plain(e)); }
+  S.on = true;
+  status((demo ? 'Simulated A30M' : 'A30M') + (S.volts != null ? ` connected. Battery ${S.volts.toFixed(2)} V.` : ' connected, but it did not give the battery voltage.') + ' Now press "Read the car".');
+}
+// Voltage is a nice-to-have: if the A30M will not give it, carry on without it.
+async function readVolts(tries) {
+  if (S.noVolts) return;
+  for (let k = 0; k < tries; k++) try { S.volts = await vci.volts(); return; } catch (e) { if (!vci) throw e; log('! voltage: ' + plain(e)); }
+  S.volts = null; S.noVolts = true;
 }
 const unit = id => ({ 0x7E8: 'engine', 0x7E9: 'gearbox', 0x18DAF110: 'engine', 0x18DAF118: 'gearbox' })[id] || 'unit ' + id.toString(16).toUpperCase();
 async function step(name, fn) { try { return await fn(); } catch (e) { if (!vci) throw e; S.notes.push(name + ': ' + e.message); log('! ' + name + ': ' + e.message); } }
@@ -314,7 +330,7 @@ async function scan() {
 const ORDER = [0x0C, 0x05, 0x42, 0x04, 6, 7, 8, 9, 0x0B, 0x11, 0x0E, 0x0F, 0x14, 0x15, 0x18, 0x19, 0x0D, 0x21];
 let misses = 0;
 async function sample() {
-  S.volts = await vci.volts(); let got = 0;
+  await readVolts(2); let got = 0;
   for (const p of S.pids) {
     if (!obd) return;
     const r = await obd.ask([1, p], { ms: 500, all: false }); if (!r.length) continue;
@@ -458,5 +474,5 @@ $('live').onclick = () => {
 $('stop').onclick = async () => { liveOn = false; const l = link; link = vci = obd = null; if (l) l.close(); await sleep(50); status('Disconnected.'); buttons(); };
 $('copy').onclick = () => copy(report());
 $('copylog').onclick = () => copy(cleanLog(LOG));
-log('# app version 4');
+log('# app version 5');
 buttons();
