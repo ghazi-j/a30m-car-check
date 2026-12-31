@@ -327,9 +327,10 @@ async function sample() {
 
 // ---------- Bluetooth ----------
 // Bluefy on iPhone rejects short numeric IDs with a bare "2" and mishandles name filters, so: full IDs, no filters.
-const full = x => '0000' + x + '-0000-1000-8000-00805f9b34fb';
+const full = x => x.length > 4 ? x : '0000' + x + '-0000-1000-8000-00805f9b34fb';
 const same = (uuid, x) => { const u = String(uuid).toLowerCase(); return u === x || u === full(x); };
-const SERVICES = ['fee7', 'fff0', 'ffe0', '18f0'];
+// fee7 is the channel in the notes; the rest are common serial-over-Bluetooth services, tried only if fee7 is absent.
+const SERVICES = ['fee7', 'fff0', 'ffe0', '18f0', 'ff00', 'ae00', 'ae30', 'fee0', 'abf0', '6e400001-b5a3-f393-e0a9-e50e24dcca9e', '49535343-fe7d-4ae5-8fa9-9fafd205e455', 'e7810a71-73ae-499d-8c15-faa9aef0c3f2'];
 const plain = e => e && e.message ? e.message : String(e);
 class Ble {
   async open() {
@@ -345,19 +346,55 @@ class Ble {
     log('# device type ' + (dev.name || 'no name').split('-')[0]); this.dev = dev;
     dev.addEventListener('gattserverdisconnected', () => this.onclose && this.onclose());
     try {
-      const gatt = await dev.gatt.connect(); let pick = null;
-      for (const s of SERVICES) {
-        let sv; try { sv = await gatt.getPrimaryService(full(s)); } catch (e) { log(`# no service ${s}: ${plain(e)}`); continue; }
-        const cs = await sv.getCharacteristics();
-        for (const c of cs) log(`# service ${s} characteristic ${String(c.uuid).slice(0, 8)} ${['notify', 'indicate', 'write', 'writeWithoutResponse'].filter(k => c.properties && c.properties[k]).join(' ')}`);
-        if (s === 'fee7') { const w = cs.find(c => same(c.uuid, '36f5')), n = cs.find(c => same(c.uuid, '36f6')); if (w && n) { pick = [w, n]; break; } }
+      const found = await this.discover(await dev.gatt.connect());
+      if (!found.length) throw Error('Connected to the A30M, but iPhone did not show its services. Copy the connection log for Claude.');
+      if (!/^(A30|ZJD|ZB)/i.test(dev.name || '')) throw Error('That device is not an A30M. Tap Connect again and pick the one starting with A30M.');
+      const pairs = this.pairs(found);
+      if (!pairs.length) throw Error('Connected to the A30M, but no usable data channel. Copy the connection log for Claude.');
+      for (const p of pairs) {
+        log(`# trying channel ${p.name}`);
+        try { await this.use(p); await new Vci(this).hello(); log('# channel works'); return this; }
+        catch (e) { log(`! channel ${p.name}: ${plain(e)}`); try { await p.n.stopNotifications(); } catch { } }
       }
-      if (!pick) throw Error('Connected, but the A30M data channel was not found. Copy the connection log for Claude.');
-      [this.w, this.n] = pick;
-      this.n.addEventListener('characteristicvaluechanged', e => { const v = e.target.value; this.ondata && this.ondata(new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))); });
-      await this.n.startNotifications();
+      throw Error('Connected to the A30M, but it did not reply. Copy the connection log for Claude.');
     } catch (e) { this.close(); throw e; }
-    return this;
+  }
+  // Bluefy's service lookups are unreliable, so ask in several ways and keep whatever comes back.
+  async discover(gatt) {
+    const seen = new Map(), keep = async (sv, how) => {
+      const u = String(sv.uuid).toLowerCase(); if (seen.has(u)) return;
+      try {
+        const cs = Array.from(await sv.getCharacteristics()); seen.set(u, { u, cs });
+        log(`# service ${u} (${how})`);
+        for (const c of cs) log(`#   ${String(c.uuid).toLowerCase()} ${['read', 'notify', 'indicate', 'write', 'writeWithoutResponse'].filter(k => c.properties && c.properties[k]).join(' ')}`);
+      } catch (e) { log(`! service ${u} characteristics: ${plain(e)}`); }
+    };
+    for (const wait of [300, 1500]) {
+      await sleep(wait); log(`# looking for services, connected: ${gatt.connected}`);
+      for (const [how, u] of [['full', full('fee7')], ['capitals', full('fee7').toUpperCase()], ['short', 'fee7'], ['number', 0xFEE7]]) {
+        if (seen.size) break;
+        try { await keep(await gatt.getPrimaryService(u), how); } catch (e) { log(`# fee7 as ${how}: ${plain(e)}`); }
+      }
+      try { const all = Array.from(await gatt.getPrimaryServices()); log(`# full list: ${all.length} service(s)`); for (const sv of all) await keep(sv, 'list'); } catch (e) { log(`# full list: ${plain(e)}`); }
+      if (!this.pairs([...seen.values()]).length) for (const x of SERVICES.slice(1)) try { await keep(await gatt.getPrimaryService(full(x)), 'direct'); } catch { }
+      if (this.pairs([...seen.values()]).length) break;
+    }
+    return [...seen.values()];
+  }
+  pairs(found) {
+    const out = [], can = (c, ...k) => !c.properties || k.some(x => c.properties[x]);
+    for (const { u, cs } of found) { const w = cs.find(c => same(c.uuid, '36f5')), n = cs.find(c => same(c.uuid, '36f6')); if (w && n) out.push({ name: u.slice(0, 8) + ' 36f5/36f6', w, n }); }
+    if (out.length) return out;
+    for (const x of SERVICES) for (const { u, cs } of found) if (same(u, x)) {
+      const n = cs.find(c => can(c, 'notify', 'indicate')), w = cs.find(c => c !== n && can(c, 'write', 'writeWithoutResponse')) || (n && can(n, 'write', 'writeWithoutResponse') ? n : null);
+      if (w && n) out.push({ name: `${u.slice(0, 8)} ${String(w.uuid).slice(0, 8)}/${String(n.uuid).slice(0, 8)}`, w, n });
+    }
+    return out;
+  }
+  async use({ w, n }) {
+    this.w = w; this.n = n;
+    n.addEventListener('characteristicvaluechanged', e => { if (this.n !== n) return; const v = e.target.value; this.ondata && this.ondata(new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))); });
+    await n.startNotifications();
   }
   async write(b) {
     const p = this.w.properties, ack = !p || p.write || !p.writeWithoutResponse;
@@ -422,5 +459,5 @@ $('live').onclick = () => {
 $('stop').onclick = async () => { liveOn = false; const l = link; link = vci = obd = null; if (l) l.close(); await sleep(50); status('Disconnected.'); buttons(); };
 $('copy').onclick = () => copy(report());
 $('copylog').onclick = () => copy(cleanLog(LOG));
-log('# app version 2');
+log('# app version 3');
 buttons();
