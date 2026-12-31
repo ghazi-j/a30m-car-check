@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>A30M car check</title>
+<meta name="claude:search" content="A read-only car diagnostic page for the XTOOL A30M Bluetooth dongle. It reads battery voltage, fault codes and live engine data, explains findings in plain words and copies a report. Includes a simulated car. Also known as an OBD2 scanner app.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#101418);--ink:light-dark(#101418,#f2f4f5);--soft:light-dark(#eef0f1,#1d242a);--mute:light-dark(#56616a,#a5b0b8);--hot:#ffd84a;--bad:light-dark(#b3261e,#ff8a80);--ok:light-dark(#19703b,#7fd99a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Manrope,-apple-system,system-ui,sans-serif;overflow-x:clip}
+main{max-width:720px;margin:auto;padding:0 16px 48px}
+header{background:var(--hot);color:#101418}header div{max-width:720px;margin:auto;padding:20px 16px}
+h1{font-size:32px;line-height:1.05;margin:0 0 6px}h2{font-size:20px;margin:28px 0 8px}p{margin:6px 0}
+button{font:inherit;font-weight:700;min-height:48px;padding:10px 18px;border:2px solid var(--ink);border-radius:10px;background:var(--bg);color:var(--ink);cursor:pointer}
+button.main{background:var(--ink);color:var(--bg)}button:disabled{opacity:.4}button:focus-visible{outline:3px solid #2f7de1;outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}.row button{flex:1 1 150px}
+#status{padding:12px 14px;border-radius:10px;background:var(--soft);margin-top:16px}
+#status.bad{border:2px solid var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:1px;background:var(--soft);border:1px solid var(--soft)}
+.grid div{background:var(--bg);padding:12px}.grid b{display:block;font-size:26px;line-height:1.2;font-variant-numeric:tabular-nums}.grid span,.small{color:var(--mute);font-size:14px}
+ul{list-style:none;margin:0;padding:0}li{padding:12px 0;border-bottom:1px solid var(--soft)}
+li b{display:block}.high b{color:var(--bad)}.good b{color:var(--ok)}
+#log{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,monospace;background:var(--soft);padding:12px;max-height:320px;overflow:auto}
+textarea{width:100%;height:200px;font:16px/1.4 ui-monospace,monospace;background:var(--soft);color:var(--ink);border:0;padding:12px}
+summary{min-height:44px;padding:10px 0;font-weight:700;cursor:pointer}[hidden]{display:none!important}
+</style></head><body>
+<header><div><h1>A30M car check</h1><p>Reads your car. Never clears codes, never changes anything.</p></div></header>
+<main>
+<div id="status" role="status">Plug the A30M into the car, turn the ignition on, and close the XTOOL app. Stay parked.</div>
+<div class="row"><button class="main" id="connect">Connect to A30M</button><button id="demo">Try a simulated car</button></div>
+<div class="row"><button id="scan" disabled>Read the car</button><button id="live" disabled>Start live data</button><button id="stop" hidden>Disconnect</button></div>
+<button id="any" hidden>My A30M is not in the list: show all devices</button>
+<section id="result" hidden>
+<p id="sim" class="small" hidden><b>Simulated car. These are not your car's results.</b></p>
+<h2>Live readings</h2><div class="grid" id="gauges"></div>
+<h2>What I found</h2><ul id="finds"></ul>
+<h2>Fault codes</h2><ul id="codes"><li class="small">Press "Read the car".</li></ul>
+<h2>Send to Claude</h2><p class="small">Copies codes, readings and the connection log. The serial part of the VIN is left out.</p>
+<div class="row"><button class="main" id="copy">Copy report</button></div><textarea id="report" aria-label="Report text" readonly hidden></textarea>
+</section>
+<details><summary>Connection log</summary><div id="log"></div><div class="row"><button id="copylog">Copy log</button></div></details>
+<p class="small">Unofficial test version, not made by XTOOL. It covers engine and emissions data only. Use XTOOL's app for ABS, airbags and tests. Do not use it while driving.</p>
+</main>
+<script src="app.js"></script>
+</body></html>
