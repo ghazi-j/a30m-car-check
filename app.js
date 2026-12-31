@@ -329,8 +329,10 @@ async function sample() {
 // Bluefy on iPhone rejects short numeric IDs with a bare "2" and mishandles name filters, so: full IDs, no filters.
 const full = x => x.length > 4 ? x : '0000' + x + '-0000-1000-8000-00805f9b34fb';
 const same = (uuid, x) => { const u = String(uuid).toLowerCase(); return u === x || u === full(x); };
-// fee7 is the channel in the notes; the rest are common serial-over-Bluetooth services, tried only if fee7 is absent.
-const SERVICES = ['fee7', 'fff0', 'ffe0', '18f0', 'ff00', 'ae00', 'ae30', 'fee0', 'abf0', '6e400001-b5a3-f393-e0a9-e50e24dcca9e', '49535343-fe7d-4ae5-8fa9-9fafd205e455', 'e7810a71-73ae-499d-8c15-faa9aef0c3f2'];
+// Exact data channels only: service -> [send, receive]. ffff is what a real A30M showed on iPhone; fee7 is from the notes.
+// Never write to anything else: other channels can hold the Bluetooth chip's own settings.
+const LAYOUT = { ffff: ['fff2', 'fff1'], fee7: ['36f5', '36f6'], fff0: ['fff2', 'fff1'], ff00: ['ff02', 'ff01'], '18f0': ['2af1', '2af0'] };
+const SERVICES = Object.keys(LAYOUT);
 const plain = e => e && e.message ? e.message : String(e);
 class Ble {
   async open() {
@@ -354,15 +356,15 @@ class Ble {
       for (const p of pairs) {
         log(`# trying channel ${p.name}`);
         try { await this.use(p); await new Vci(this).hello(); log('# channel works'); return this; }
-        catch (e) { log(`! channel ${p.name}: ${plain(e)}`); try { await p.n.stopNotifications(); } catch { } }
+        catch (e) { log(`! channel ${p.name}: ${plain(e)}`); }
       }
       throw Error('Connected to the A30M, but it did not reply. Copy the connection log for Claude.');
     } catch (e) { this.close(); throw e; }
   }
   // Bluefy's service lookups are unreliable, so ask in several ways and keep whatever comes back.
   async discover(gatt) {
-    const seen = new Map(), keep = async (sv, how) => {
-      const u = String(sv.uuid).toLowerCase(); if (seen.has(u)) return;
+    const seen = new Map(), keep = async (sv, how, asked) => {
+      const u = String(sv.uuid || asked).toLowerCase(); if (seen.has(u)) return;
       try {
         const cs = Array.from(await sv.getCharacteristics()); seen.set(u, { u, cs });
         log(`# service ${u} (${how})`);
@@ -371,33 +373,30 @@ class Ble {
     };
     for (const wait of [300, 1500]) {
       await sleep(wait); log(`# looking for services, connected: ${gatt.connected}`);
-      for (const [how, u] of [['full', full('fee7')], ['capitals', full('fee7').toUpperCase()], ['short', 'fee7'], ['number', 0xFEE7]]) {
-        if (seen.size) break;
-        try { await keep(await gatt.getPrimaryService(u), how); } catch (e) { log(`# fee7 as ${how}: ${plain(e)}`); }
-      }
       try { const all = Array.from(await gatt.getPrimaryServices()); log(`# full list: ${all.length} service(s)`); for (const sv of all) await keep(sv, 'list'); } catch (e) { log(`# full list: ${plain(e)}`); }
-      if (!this.pairs([...seen.values()]).length) for (const x of SERVICES.slice(1)) try { await keep(await gatt.getPrimaryService(full(x)), 'direct'); } catch { }
+      if (!this.pairs([...seen.values()]).length) for (const x of SERVICES) try { await keep(await gatt.getPrimaryService(full(x)), 'direct', x); } catch { }
       if (this.pairs([...seen.values()]).length) break;
     }
     return [...seen.values()];
   }
   pairs(found) {
-    const out = [], can = (c, ...k) => !c.properties || k.some(x => c.properties[x]);
-    for (const { u, cs } of found) { const w = cs.find(c => same(c.uuid, '36f5')), n = cs.find(c => same(c.uuid, '36f6')); if (w && n) out.push({ name: u.slice(0, 8) + ' 36f5/36f6', w, n }); }
-    if (out.length) return out;
-    for (const x of SERVICES) for (const { u, cs } of found) if (same(u, x)) {
-      const n = cs.find(c => can(c, 'notify', 'indicate')), w = cs.find(c => c !== n && can(c, 'write', 'writeWithoutResponse')) || (n && can(n, 'write', 'writeWithoutResponse') ? n : null);
-      if (w && n) out.push({ name: `${u.slice(0, 8)} ${String(w.uuid).slice(0, 8)}/${String(n.uuid).slice(0, 8)}`, w, n });
+    const out = [];
+    for (const [x, [ws, ns]] of Object.entries(LAYOUT)) for (const { u, cs } of found) if (same(u, x)) {
+      const w = cs.find(c => same(c.uuid, ws)), n = cs.find(c => same(c.uuid, ns)); if (!w || !n) continue;
+      const p = w.properties || {}, modes = [p.write && 'ack', p.writeWithoutResponse && 'fast'].filter(Boolean);
+      for (const mode of modes.length ? modes : ['ack']) out.push({ name: `${x} ${ws}/${ns} ${mode}`, w, n, mode });
     }
     return out;
   }
-  async use({ w, n }) {
-    this.w = w; this.n = n;
+  async use({ w, n, mode }) {
+    this.w = w; this.mode = mode;
+    if (this.n === n) return;
+    this.n = n;
     n.addEventListener('characteristicvaluechanged', e => { if (this.n !== n) return; const v = e.target.value; this.ondata && this.ondata(new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))); });
     await n.startNotifications();
   }
   async write(b) {
-    const p = this.w.properties, ack = !p || p.write || !p.writeWithoutResponse;
+    const ack = this.mode !== 'fast';
     for (let i = 0; i < b.length; i += 20) {
       const c = b.slice(i, i + 20);
       if (ack) await (this.w.writeValueWithResponse ? this.w.writeValueWithResponse(c) : this.w.writeValue(c));
@@ -459,5 +458,5 @@ $('live').onclick = () => {
 $('stop').onclick = async () => { liveOn = false; const l = link; link = vci = obd = null; if (l) l.close(); await sleep(50); status('Disconnected.'); buttons(); };
 $('copy').onclick = () => copy(report());
 $('copylog').onclick = () => copy(cleanLog(LOG));
-log('# app version 3');
+log('# app version 4');
 buttons();
